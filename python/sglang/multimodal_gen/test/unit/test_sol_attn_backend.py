@@ -15,6 +15,7 @@ class TestSolAttnBackend(unittest.TestCase):
     def test_dense_backend_aliases(self):
         for raw, expected in (
             ("fa", "fa"),
+            ("torch_sdpa", "torch_sdpa"),
             ("sage", "sage_attn"),
             ("sage_attn", "sage_attn"),
         ):
@@ -28,7 +29,7 @@ class TestSolAttnBackend(unittest.TestCase):
                     _get_sol_attn_runtime_config()["dense_backend"], expected
                 )
         server_args = MagicMock()
-        server_args.attention_backend_config = {"dense_backend": "torch_sdpa"}
+        server_args.attention_backend_config = {"dense_backend": "unknown"}
         with (
             patch(
                 "sglang.multimodal_gen.runtime.layers.attention.backends.sol_attn.get_global_server_args",

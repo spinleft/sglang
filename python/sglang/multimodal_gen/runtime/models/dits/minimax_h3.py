@@ -4418,62 +4418,69 @@ class MiniMaxH3DiTModel(SpectrumMixin, BaseDiT, LayerwiseOffloadableModuleMixin)
             # (Ulysses) and/or ring-rotates KV across ring ranks; everything
             # else, including the final layer, is row-local. Only the narrow
             # video/audio logits are gathered after the final layer.
-            fuse_cross_block_norm1 = (
-                current_platform.is_npu()
-                and not torch.is_grad_enabled()
-                and not spectrum_on
-                and not is_layerwise_offloaded_module(self)
-                and get_mindiesd_modulate_op("indexed_gate_rms_norm_scale_shift")
-                is not None
-                and len(self.blocks) > 1
-                and all(
-                    isinstance(b, MiniMaxH3DiTBlock)
-                    and not b.preserve_input_for_cache_dit
-                    for b in self.blocks
-                )
+            block_kwargs = dict(
+                adaln_input=adaln_input,
+                combined_indices=block_combined,
+                rope_cache=rope_cache,
+                cu_seqlens=cu_seqlens,
+                cu_seqlens_host=cu_seqlens_host,
+                max_seqlen=max_seqlen,
+                subblock_sparse_query_block_mask=subblock_sparse_query_block_mask,
+                ulysses_active=ulysses_ws > 1,
+                ring_active=ring_ws > 1,
+                block_adaln_params=block_adaln_params,
+                combined_runs=block_combined_runs,
             )
-            pre_msa_hidden: torch.Tensor | None = None
-            num_blocks = len(self.blocks)
-            for block_idx, block in enumerate(self.blocks):
-                next_block = (
-                    self.blocks[block_idx + 1]
-                    if fuse_cross_block_norm1 and block_idx + 1 < num_blocks
-                    else None
-                )
-                has_next = next_block is not None and not _accepts_mxfp8_input(
-                    next_block.attn.qkv_proj
-                )
-                next_norm1 = next_block.norm1 if has_next else None
-                next_msa_adaln = (
-                    (
-                        block_adaln_params[next_block.layer_index][0],
-                        block_adaln_params[next_block.layer_index][1],
+            cache = getattr(self, "_h3_fbc", None)
+            if cache is not None:
+                hidden = cache.run(self.blocks, hidden, block_kwargs)
+            else:
+                fuse_cross_block_norm1 = (
+                    current_platform.is_npu()
+                    and not torch.is_grad_enabled()
+                    and not spectrum_on
+                    and not is_layerwise_offloaded_module(self)
+                    and get_mindiesd_modulate_op("indexed_gate_rms_norm_scale_shift")
+                    is not None
+                    and len(self.blocks) > 1
+                    and all(
+                        isinstance(b, MiniMaxH3DiTBlock)
+                        and not b.preserve_input_for_cache_dit
+                        for b in self.blocks
                     )
-                    if has_next and block_adaln_params is not None
-                    else None
                 )
-                block_out = block(
-                    hidden,
-                    adaln_input=adaln_input,
-                    combined_indices=block_combined,
-                    rope_cache=rope_cache,
-                    cu_seqlens=cu_seqlens,
-                    cu_seqlens_host=cu_seqlens_host,
-                    max_seqlen=max_seqlen,
-                    subblock_sparse_query_block_mask=subblock_sparse_query_block_mask,
-                    ulysses_active=ulysses_ws > 1,
-                    ring_active=ring_ws > 1,
-                    block_adaln_params=block_adaln_params,
-                    combined_runs=block_combined_runs,
-                    pre_msa_hidden=pre_msa_hidden,
-                    next_norm1=next_norm1,
-                    next_msa_adaln=next_msa_adaln,
-                )
-                if isinstance(block_out, tuple):
-                    hidden, pre_msa_hidden = block_out
-                else:
-                    hidden = block_out
-                    pre_msa_hidden = None
+                pre_msa_hidden: torch.Tensor | None = None
+                num_blocks = len(self.blocks)
+                for block_idx, block in enumerate(self.blocks):
+                    next_block = (
+                        self.blocks[block_idx + 1]
+                        if fuse_cross_block_norm1 and block_idx + 1 < num_blocks
+                        else None
+                    )
+                    has_next = next_block is not None and not _accepts_mxfp8_input(
+                        next_block.attn.qkv_proj
+                    )
+                    next_norm1 = next_block.norm1 if has_next else None
+                    next_msa_adaln = (
+                        (
+                            block_adaln_params[next_block.layer_index][0],
+                            block_adaln_params[next_block.layer_index][1],
+                        )
+                        if has_next and block_adaln_params is not None
+                        else None
+                    )
+                    block_out = block(
+                        hidden,
+                        **block_kwargs,
+                        pre_msa_hidden=pre_msa_hidden,
+                        next_norm1=next_norm1,
+                        next_msa_adaln=next_msa_adaln,
+                    )
+                    if isinstance(block_out, tuple):
+                        hidden, pre_msa_hidden = block_out
+                    else:
+                        hidden = block_out
+                        pre_msa_hidden = None
             if spectrum_on:
                 self._h3_spectrum_record_targets(
                     hidden, audio_pos, infer_out_pos, row_start, row_stop

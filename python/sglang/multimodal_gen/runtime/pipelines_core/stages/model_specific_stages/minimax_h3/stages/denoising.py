@@ -984,7 +984,14 @@ class MiniMaxH3DenoisingStage(DenoisingStage):
                 # same value for the initial and condition noise.
                 seed = 42 if ctx.plan.seed is None else int(ctx.plan.seed)
                 renoise_generator = torch.Generator(device=device).manual_seed(seed)
+            from sglang.multimodal_gen.runtime.cache.minimax_h3_fbc import (
+                first_block_cache_request,
+            )
+
             with (
+                first_block_cache_request(
+                    model, "ref2va" if ctx.is_ref2va else "fl2va", packed, logger
+                ),
                 maybe_nvtx_range("denoising_loop", self.current_use_nvtx),
                 self.progress_bar(
                     total=len(sigmas_video) - 1,
@@ -1301,6 +1308,9 @@ class MiniMaxH3DenoisingStage(DenoisingStage):
                 # MiniMaxH3DiTModel.forward() and skips the block stack on
                 # forecast steps; replaying a graph warmed with Spectrum off
                 # would skip begin_spectrum_step() and run the full blocks.
+                return model(**call_kwargs)
+            # Graph replay would bypass the per-step cache decision.
+            if getattr(model, "_h3_fbc", None) is not None:
                 return model(**call_kwargs)
             runner = self._maybe_get_bcg_runner(model)
             if runner is None:

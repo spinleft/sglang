@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import inspect
 import re
+from contextvars import ContextVar
 
 import torch
 
@@ -20,7 +21,8 @@ from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 logger = init_logger(__name__)
 
 _SOL_ATTN_HEAD_DIM = 128
-_DENSE_BACKENDS = {"fa", "sage_attn"}
+h3_prefix_tokens: ContextVar[int] = ContextVar("h3_prefix_tokens", default=0)
+_DENSE_BACKENDS = {"fa", "sage_attn", "torch_sdpa"}
 
 
 def _parse_layer_ranges(spec: str | int | None) -> frozenset[int]:
@@ -108,10 +110,12 @@ class SolAttnImpl(AttentionImpl):
         **extra_impl_args,
     ) -> None:
         del num_heads, num_kv_heads, extra_impl_args
-        if head_size != _SOL_ATTN_HEAD_DIM:
-            raise ValueError(
-                f"Sol-Attn requires head_size={_SOL_ATTN_HEAD_DIM}, got {head_size}"
-            )
+        # Sol-Engine's adapters fall back to dense attention on an ineligible
+        # call (head dim is not the released 128). SGLang runs this backend on
+        # every layer the selector reaches, including the 72-dim auxiliaries, so
+        # an ineligible layer must stay dense instead of failing the worker.
+        self._head_size = head_size
+        self._sol_eligible = head_size == _SOL_ATTN_HEAD_DIM
         self.causal = causal
         self.softmax_scale = softmax_scale
         self.prefix = prefix
@@ -124,6 +128,8 @@ class SolAttnImpl(AttentionImpl):
         return int(match.group(1)) if match else None
 
     def _should_use_dense(self) -> bool:
+        if not self._sol_eligible:
+            return True
         cfg = _get_sol_attn_runtime_config()
         try:
             from sglang.multimodal_gen.runtime.managers.forward_context import (
@@ -204,6 +210,8 @@ class SolAttnImpl(AttentionImpl):
         query: torch.Tensor,
         key: torch.Tensor,
         value: torch.Tensor,
+        *,
+        sink_tokens: int | None = None,
     ) -> torch.Tensor:
         from sol_attn import sol_attn
 
@@ -222,7 +230,7 @@ class SolAttnImpl(AttentionImpl):
             "thresh_type": cfg["thresh_type"],
             "kv_splits": _resolve_kv_splits(q, cfg["kv_splits"]),
             "sink_start": cfg["sink_start"],
-            "sink_tokens": cfg["sink_tokens"],
+            "sink_tokens": cfg["sink_tokens"] if sink_tokens is None else sink_tokens,
         }
         # Wan2GP Ada port: INT8-QK Triton; official NVlabs API has no int8_qk.
         if "int8_qk" in self._sol_params and tuple(
@@ -231,6 +239,80 @@ class SolAttnImpl(AttentionImpl):
             kwargs["int8_qk"] = True
         kwargs = {k: v for k, v in kwargs.items() if k in self._sol_params}
         return sol_attn(q, k, v, **kwargs).squeeze(0)
+
+    def _dense_by_backend(
+        self,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        *,
+        cu_seqlens: torch.Tensor,
+        max_seqlen: int,
+    ) -> torch.Tensor:
+        backend = _get_sol_attn_runtime_config()["dense_backend"]
+        if self._head_size not in (64, 128):
+            # FlashAttention has no kernel for these head dims (e.g. the 72-dim
+            # auxiliaries); reference SDPA covers 32..256.
+            backend = "torch_sdpa"
+        if backend == "sage_attn":
+            return self._dense_sage(query, key, value, cu_seqlens=cu_seqlens)
+        if backend == "torch_sdpa":
+            return self._dense_sdpa(
+                query, key, value, cu_seqlens=cu_seqlens, max_seqlen=max_seqlen
+            )
+        return self._dense_fa(
+            query, key, value, cu_seqlens=cu_seqlens, max_seqlen=max_seqlen
+        )
+
+    def _dense_sdpa(
+        self,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        *,
+        cu_seqlens: torch.Tensor,
+        max_seqlen: int,
+    ) -> torch.Tensor:
+        """SGLang's reference SDPA path; the SM80 dense fallback for the prefix."""
+        from sglang.multimodal_gen.runtime.layers.attention.backends.sdpa import (
+            SDPAImpl,
+        )
+
+        impl = SDPAImpl(
+            num_heads=query.shape[1],
+            head_size=query.shape[2],
+            causal=self.causal,
+            softmax_scale=self.softmax_scale,
+        )
+        return impl.forward_varlen(
+            query,
+            key,
+            value,
+            cu_seqlens=cu_seqlens,
+            max_seqlen=max_seqlen,
+            cu_seqlens_host=tuple(int(item) for item in cu_seqlens.tolist()),
+        )
+
+    def _run_sparse_mdit(
+        self,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+    ) -> torch.Tensor:
+        """H3 keeps the conditioning prefix dense for both Q and KV."""
+        sink = h3_prefix_tokens.get()
+        if not 0 < sink < query.shape[0]:
+            return self._run_sol_attn_thd(query, key, value)
+        out = self._run_sol_attn_thd(query, key, value, sink_tokens=sink)
+        # A100 adapter._dense_queries slices Q only. All live KV rows
+        # participate in the dense prefix, including the target video.
+        out[:sink] = torch.nn.functional.scaled_dot_product_attention(
+            query[:sink].transpose(0, 1).unsqueeze(0),
+            key.transpose(0, 1).unsqueeze(0),
+            value.transpose(0, 1).unsqueeze(0),
+            scale=self.softmax_scale,
+        ).squeeze(0).transpose(0, 1)
+        return out
 
     def forward(
         self,
@@ -242,8 +324,6 @@ class SolAttnImpl(AttentionImpl):
         del attn_metadata
         # ``query`` is NHD: [B, T, H, D]
         if self._should_use_dense():
-            if _get_sol_attn_runtime_config()["dense_backend"] == "sage_attn":
-                return self._dense_sage(query, key, value)
             # NHD [B, T, H, D] → packed THD [B*T, H, D] (plain reshape; do not
             # transpose — that would scramble token order for flash_attn_varlen).
             q = query.reshape(
@@ -260,7 +340,7 @@ class SolAttnImpl(AttentionImpl):
                 device=query.device,
                 dtype=torch.int32,
             )
-            out = self._dense_fa(
+            out = self._dense_by_backend(
                 q, k, v, cu_seqlens=cu_seqlens, max_seqlen=query.shape[1]
             )
             return out.reshape(query.shape[0], query.shape[1], query.shape[2], -1)
@@ -268,7 +348,7 @@ class SolAttnImpl(AttentionImpl):
         q = query.reshape(query.shape[0] * query.shape[1], query.shape[2], -1)
         k = key.reshape(key.shape[0] * key.shape[1], key.shape[2], -1)
         v = value.reshape(value.shape[0] * value.shape[1], value.shape[2], -1)
-        out = self._run_sol_attn_thd(q, k, v)
+        out = self._run_sparse_mdit(q, k, v)
         return out.reshape(query.shape[0], query.shape[1], query.shape[2], -1)
 
     def forward_varlen(
@@ -281,11 +361,20 @@ class SolAttnImpl(AttentionImpl):
         max_seqlen: int,
         cu_seqlens_host: tuple[int, ...] | None = None,
     ) -> torch.Tensor:
-        del cu_seqlens_host
         if self._should_use_dense():
-            if _get_sol_attn_runtime_config()["dense_backend"] == "sage_attn":
-                return self._dense_sage(query, key, value, cu_seqlens=cu_seqlens)
-            return self._dense_fa(
+            return self._dense_by_backend(
                 query, key, value, cu_seqlens=cu_seqlens, max_seqlen=max_seqlen
             )
-        return self._run_sol_attn_thd(query, key, value)
+        # H3 packs one live document followed by Ulysses padding.
+        if (
+            cu_seqlens_host is not None
+            and len(cu_seqlens_host) == 3
+            and cu_seqlens_host[1] < query.shape[0]
+            and h3_prefix_tokens.get()
+        ):
+            live = cu_seqlens_host[1]
+            out = torch.empty_like(query)
+            out[:live] = self._run_sparse_mdit(query[:live], key[:live], value[:live])
+            out[live:].zero_()
+            return out
+        return self._run_sparse_mdit(query, key, value)
